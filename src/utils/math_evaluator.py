@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from utils.counting_numbers import bare, decimal_digits, parse_number_word
 
 MAX_COUNT=10**12
 WORKER=Path(__file__).with_name('math_worker.py').resolve()
@@ -17,9 +18,15 @@ class Evaluator:
         text=expression.strip()
         if not text or len(text)>250:
             return {'ok':False,'error':'Use 1–250 characters.'}
-        # Exact decimal integer fast path; same bound as symbolic evaluation.
-        if re.fullmatch(r'[0-9]{1,20}',text):
-            n=int(text)
+        # Whole number words only; keep arbitrary sentences out of the calculator.
+        word = parse_number_word(text)
+        if word is not None:
+            return {'ok':True,'result':str(word),'integer':word,'approximation':None}
+        text=decimal_digits(text)
+        # Exact integer fast path; same bound as symbolic evaluation.
+        literal=bare(text)
+        if re.fullmatch(r'[0-9]{1,20}',literal) or re.fullmatch(r'0[bB][01]{1,64}',literal):
+            n=int(literal,2) if literal.startswith(('0b','0B')) else int(literal)
             return {'ok':True,'result':str(n),'integer':n if n<=MAX_COUNT else None,'approximation':None}
         if self.active>=2:
             return {'ok':False,'error':'Calculator busy. Try again shortly.','unavailable':True}

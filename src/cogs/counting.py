@@ -10,6 +10,8 @@ from nextcord.ext import commands
 from app_config import get_command_guild_ids, load_optional_config
 from utils.math_evaluator import Evaluator, MAX_COUNT
 from utils.counting_store import CountingStore, apply_count, apply_restore
+from utils.counting_numbers import parse_number_word
+from utils.counting_easter_eggs import contextual_count, milestone_reply, roll_encounter, encounter_description
 
 log=logging.getLogger(__name__)
 GUILD_IDS=get_command_guild_ids(load_optional_config())
@@ -24,8 +26,14 @@ Use `/test` to privately check an expression without affecting the game.
 **Basic Operations**
 `a+b` addition, `a-b` subtraction, `a*b` multiplication, `a/b` division
 `a^b` or `a**b` exponentiation; `n!` or `factorial(n)` factorial
+`a % b`, `a mod b`, or `mod(a,b)` integer remainder: `17 mod 5` → 2. Use spaces around infix mod. Divisor cannot be zero.
+`0b1010` binary → 10. Use the 0b prefix (up to 64 bits); plain digits are decimal.
 `a=b` verifies that both sides are exactly equal.
 Examples: `2^3` → 8; `5!` → 120; `1+1=2` → 2.
+
+**Languages and Number Formats**
+Unicode decimal digits: `٢١`, `۲۱`, `२१`, `２１` → 21; also in expressions.
+Whole number words (0–999), e.g. English `twenty-one`, Spanish `veintiuno`, French `vingt et un`, German `einundzwanzig`, Arabic `واحد وعشرون`, Hindi `इक्कीस`, Chinese/Japanese `二十一` → 21. Common spellings only; use digits for larger numbers. Number words must be the entire input, not part of an expression.
 
 **Constants and Formatting**
 `pi` or `π`: pi; `e` or `ℯ`: Euler's number; `i` or `ⅈ`: imaginary unit (i² = -1).
@@ -96,8 +104,9 @@ def duration(seconds):
 def looks_like_math(text):
     # Only delete obvious non-math conversation, not malformed math attempts.
     # Recognize math inside Discord inline code before sending it to the parser.
+    if parse_number_word(text) is not None: return True
     text = text.lstrip().lstrip("`").lstrip()
-    return bool(re.match(r'\s*(?:[0-9.(+\-−π√ℯⅈ]|(?:pi|e|i|sqrt|abs|sin|cos|tan|asin|acos|atan|log|ln|exp|floor|ceil|factorial|binomial|sum|prod|integral|int|diff)\b)',text,re.I))
+    return bool(re.match(r'\s*(?:[\d.(+\-−π√ℯⅈ]|(?:pi|e|i|sqrt|abs|sin|cos|tan|asin|acos|atan|log|ln|exp|floor|ceil|factorial|binomial|sum|prod|integral|int|diff|mod)\b)',text,re.I))
 
 
 class Counting(commands.Cog):
@@ -135,6 +144,23 @@ class Counting(commands.Cog):
         try: await message.channel.send(text,allowed_mentions=NO_MENTIONS,delete_after=12)
         except nextcord.HTTPException: log.warning('Counting notice failed')
 
+    async def celebrate(self,message,number,text):
+        # Only called after a successful CAS. Notification failure never changes game state.
+        milestone=milestone_reply(number,text)
+        encounter=roll_encounter()
+        if milestone:
+            try:
+                await message.reply(milestone,mention_author=False,allowed_mentions=NO_MENTIONS)
+            except nextcord.HTTPException:
+                log.warning('Counting milestone reply failed for %s',message.id)
+        if encounter:
+            title,color=encounter
+            embed=Embed(title=title,description=encounter_description(title,message.author.mention),color=color)
+            try:
+                await message.reply(embed=embed,mention_author=False,allowed_mentions=NO_MENTIONS)
+            except nextcord.HTTPException:
+                log.warning('Counting encounter reply failed for %s',message.id)
+
     @commands.Cog.listener()
     async def on_message(self,message):
         if not self.is_channel(message) or message.author.bot or getattr(message,'webhook_id',None): return
@@ -158,13 +184,15 @@ class Counting(commands.Cog):
                 number=result['integer']
                 for _ in range(3):
                     old=await self.store.read(message.guild.id,message.channel.id)
-                    action,new,stats=apply_count(old,number,message.author.id,message.id,time.time())
+                    accepted_number=contextual_count(text,number,old['count']+1)
+                    action,new,stats=apply_count(old,accepted_number,message.author.id,message.id,time.time())
                     if action=='duplicate': return
                     if await self.store.commit(old,new): break
                 else:
                     await self.notice(message,'Count not recorded because the game changed concurrently. Try again.'); return
                 if action=='accepted':
                     await self.react(message,'✅')
+                    await self.celebrate(message,new['count'],text)
                     if stats['record']:
                         await message.channel.send(f"New all-time counting record: **{new['count']:,}**!",allowed_mentions=NO_MENTIONS)
                 else:

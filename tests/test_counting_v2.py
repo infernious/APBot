@@ -1,0 +1,210 @@
+"""Counting v2: number formats, exact probabilities and mocked Discord listener."""
+import asyncio
+from collections import Counter
+from copy import deepcopy
+import importlib.util
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock
+import ast
+import pytest
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'src'))
+from utils.counting_easter_eggs import (MILESTONES, ENCOUNTERS, ROLL_SIZE,
+    contextual_count, milestone_reply, encounter_for_roll, encounter_description)
+from utils.counting_numbers import (parse_number_word, word_numbers,
+    english, spanish, french, german, arabic, hindi, cjk)
+from utils.math_evaluator import Evaluator
+from utils.math_worker import calculate
+from utils.counting_store import initial
+
+@pytest.mark.parametrize('text,number', [
+    ('twenty-one',21),('TWENTY ONE',21),('`twenty-one`',21),
+    ('one hundred and forty-four',144),('nine hundred ninety-nine',999),
+    ('veintiuno',21),('veintidós',22),('veintidos',22),('cien',100),('quinientos doce',512),
+    ('vingt et un',21),('quatre-vingts',80),('quatre-vingt-onze',91),('deux cents',200),
+    ('einundzwanzig',21),('einhundertvierundvierzig',144),
+    ('واحد وعشرون',21),('مائة',100),('مئة وواحد',101),('اثنين',2),
+    ('इक्कीस',21),('एक सौ इक्कीस',121),('निन्यानवे',99),
+    ('二十一',21),('一百零一',101),('一百一十',110),('百十',110),('九百九十九',999),('〇',0),('ゼロ',0),
+])
+def test_words(text,number):
+    assert parse_number_word(text)==number
+
+@pytest.mark.parametrize('text', ['hello','I have two','two + two','one hundred bananas',
+    'one thousand','one-','twenty--one','twenty - one','one!','one two','`one','one`',
+    '0b101','9+10','one hundred and','one'*100,'二十一個','un deux','cent cents'])
+def test_not_words(text):
+    assert parse_number_word(text) is None
+
+@pytest.mark.parametrize('formatter',[english,spanish,french,german,arabic,hindi,cjk,lambda n:cjk(n,True)])
+def test_all_generated_words_roundtrip(formatter):
+    for n in range(1000):
+        assert parse_number_word(formatter(n))==n
+
+def test_no_language_collision():
+    assert None not in word_numbers().values()
+
+@pytest.mark.parametrize('expr,expected',[('٢١',21),('۲۱',21),('२१',21),('２１',21),
+    ('٢+٣',5),('५ mod ३',2),('２^３',8),('٢³',8),('٠b١٠١',5)])
+def test_unicode_digits(expr,expected):
+    assert calculate(expr)['integer']==expected
+
+def test_words_and_digits_fast_path(monkeypatch):
+    async def run():
+        async def forbidden(*args,**kwargs):
+            raise AssertionError('standalone numbers must not spawn a worker')
+        monkeypatch.setattr(asyncio,'create_subprocess_exec',forbidden)
+        e=Evaluator()
+        for text in ('twenty-one','veintiuno','vingt et un','einundzwanzig','واحد وعشرون',
+                     'इक्कीस','二十一','٢١','۲۱','२१','２１','0b10101','`٢١`','`0b10101`'):
+            assert (await e.evaluate(text))['integer']==21
+        assert e.active==0
+    asyncio.run(run())
+
+def test_real_worker_unicode_and_meme():
+    async def run():
+        e=Evaluator()
+        assert (await e.evaluate('٢+٣'))['integer']==5
+        assert (await e.evaluate('9 + 10'))['integer']==19
+        assert not (await e.evaluate('9+10=21'))['ok']
+        assert e.active==0
+    asyncio.run(run())
+
+@pytest.mark.parametrize('text,number,expected,result',[
+    ('9+10',19,19,19),('9 + 10',19,21,21),('`9 + 10`',19,21,21),
+    ('9+10',19,22,19),('10+9',19,21,19),('(9+10)',19,21,19),
+    ('9+10=19',19,21,19),('19',19,21,19),('٩+١٠',19,21,19),('9+10',20,21,20)])
+def test_contextual_exception(text,number,expected,result):
+    assert contextual_count(text,number,expected)==result
+
+def test_milestones():
+    assert set(MILESTONES)=={21,42,67,69,100,144,256,314,404,420,512,1000,1024,1234,1337,1600,1729,2048,31337,100000}
+    assert milestone_reply(21,'9+10')=='21. 😭'
+    assert milestone_reply(21,'21')=="what's 9 + 10?"
+    assert milestone_reply(19,'9+10') is None
+    assert milestone_reply(404,'0b110010100')=='Number not found.'
+
+def test_exact_disjoint_odds():
+    counts=Counter(encounter_for_roll(i) for i in range(ROLL_SIZE))
+    assert [counts[(title,color)] for _,title,color in ENCOUNTERS]==[3,30,50,75,150]
+    assert counts[None]==3442
+    assert len(counts)==6
+    assert [ROLL_SIZE//weight for weight,_,_ in ENCOUNTERS]==[1250,125,75,50,25]
+    for _,title,_ in ENCOUNTERS:
+        desc=encounter_description(title,'<@123>')
+        assert desc.startswith('Congratulations, <@123>!')
+        assert ('Pirate Token' in desc)==(title==ENCOUNTERS[0][1])
+        assert 'Odds' not in desc
+
+def test_help_public_scope():
+    tree=ast.parse((ROOT/'src/cogs/counting.py').read_text(encoding='utf-8'))
+    help_text=next(n.value.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='HELP' for t in n.targets))
+    for word in ('0b1010','mod(a,b)','Spanish','Arabic','Hindi','Chinese/Japanese','0–999'):
+        assert word in help_text
+    for secret in ('easter','milestone','encounter','pirate','mythical','9 + 10'):
+        assert secret not in help_text.casefold()
+    assert len(help_text.encode('utf-16-le'))//2 <=4096
+
+@pytest.fixture
+def cog_module(monkeypatch):
+    nc=ModuleType('nextcord'); ext=ModuleType('nextcord.ext'); cfg=ModuleType('app_config')
+    class HTTPException(Exception): pass
+    class Embed:
+        def __init__(self,**kw): self.__dict__.update(kw)
+        def add_field(self,**kw): pass
+        def set_footer(self,**kw): pass
+    def decorator(*args,**kwargs):
+        def register(fn):
+            fn.subcommand=decorator
+            return fn
+        return register
+    nc.Embed=Embed; nc.Interaction=object; nc.SlashOption=lambda **kw:None
+    nc.slash_command=decorator; nc.AllowedMentions=NS(none=lambda:object())
+    nc.HTTPException=HTTPException; nc.MessageType=NS(default=0,reply=1)
+    ext.commands=NS(Cog=type('Cog',(),{'listener':staticmethod(decorator)}))
+    cfg.get_command_guild_ids=lambda c:[]; cfg.load_optional_config=lambda:{}
+    for name,module in [('nextcord',nc),('nextcord.ext',ext),('app_config',cfg)]:
+        monkeypatch.setitem(sys.modules,name,module)
+    spec=importlib.util.spec_from_file_location('_counting_v2_test_cog',ROOT/'src/cogs/counting.py')
+    module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+def make_game(mod, count, last_user=10):
+    state=initial(1,2); state.update(count=count,record=count,last_user=last_user,last_message=100,started_at=1)
+    bot=NS(config={'guild_id':1,'counting_channel_id':2},db=NS(base_db=NS(database={'counting':None})))
+    cog=mod.Counting(bot)
+    class Store:
+        def __init__(self): self.state=state; self.commits=0
+        async def read(self,*args): return deepcopy(self.state)
+        async def commit(self,old,new): self.state=deepcopy(new); self.commits+=1; return True
+    cog.store=Store()
+    return cog
+
+def make_message(content,mid=101,user=20):
+    return NS(id=mid,content=content,guild=NS(id=1),channel=NS(id=2,send=AsyncMock()),
+              author=NS(id=user,bot=False,mention=f'<@{user}>'),webhook_id=None,type=0,
+              reply=AsyncMock(),add_reaction=AsyncMock(),delete=AsyncMock())
+
+@pytest.mark.parametrize('text,integer',[('21',21),('二十一',21),('`twenty-one`',21),('٢١',21),('0b10101',21),('17+4',21),('9+10',19)])
+def test_listener_accepts_all_formats_and_one_encounter(cog_module,monkeypatch,text,integer):
+    mod=cog_module
+    async def run():
+        cog=make_game(mod,20); message=make_message(text)
+        cog.evaluator.evaluate=AsyncMock(return_value={'ok':True,'integer':integer})
+        roll=Mock(return_value=encounter_for_roll(0)); monkeypatch.setattr(mod,'roll_encounter',roll)
+        await cog.on_message(message)
+        assert cog.store.state['count']==21 and cog.store.commits==1
+        message.add_reaction.assert_awaited_once_with('✅')
+        assert message.reply.await_count==2 and roll.call_count==1
+        assert message.reply.await_args_list[0].args==(('21. 😭' if text=='9+10' else "what's 9 + 10?"),)
+        embed=message.reply.await_args_list[1].kwargs['embed']
+        assert 'Pirate Token' in embed.description and '<@20>' in embed.description
+        for call in message.reply.await_args_list:
+            assert call.kwargs['mention_author'] is False
+        await cog.on_message(message)
+        assert message.reply.await_count==2 and roll.call_count==1 and cog.store.commits==1
+    asyncio.run(run())
+
+@pytest.mark.parametrize('text,integer,user,expected',[('9+10',19,20,19),('9+10',19,10,0),('19',19,20,0),('99',99,20,0),('sqrt(2)',None,20,20)])
+def test_listener_no_invalid_rewards(cog_module,monkeypatch,text,integer,user,expected):
+    mod=cog_module
+    async def run():
+        initial_count=18 if expected==19 else 20
+        cog=make_game(mod,initial_count); message=make_message(text,user=user)
+        cog.evaluator.evaluate=AsyncMock(return_value={'ok':True,'integer':integer})
+        roll=Mock(return_value=None); monkeypatch.setattr(mod,'roll_encounter',roll)
+        await cog.on_message(message)
+        assert cog.store.state['count']==expected
+        assert roll.call_count==(1 if expected==19 else 0)
+        assert not message.reply.await_count
+    asyncio.run(run())
+
+def test_cas_retry_recomputes_context(cog_module,monkeypatch):
+    mod=cog_module
+    async def run():
+        cog=make_game(mod,18); message=make_message('9+10')
+        cog.evaluator.evaluate=AsyncMock(return_value={'ok':True,'integer':19})
+        roll=Mock(return_value=None); monkeypatch.setattr(mod,'roll_encounter',roll)
+        commit=cog.store.commit
+        async def conflict(old,new):
+            cog.store.state.update(count=20,record=20,last_user=30,last_message=100)
+            cog.store.commit=commit
+            return False
+        cog.store.commit=conflict
+        await cog.on_message(message)
+        assert cog.store.state['count']==21 and roll.call_count==1
+    asyncio.run(run())
+
+def test_discord_reply_failure_does_not_undo_count(cog_module,monkeypatch):
+    mod=cog_module
+    async def run():
+        cog=make_game(mod,20); message=make_message('21')
+        message.reply.side_effect=mod.nextcord.HTTPException('reply unavailable')
+        monkeypatch.setattr(mod,'roll_encounter',lambda:encounter_for_roll(0))
+        await cog.on_message(message)
+        assert cog.store.state['count']==21 and cog.store.commits==1
+        assert message.reply.await_count==2
+    asyncio.run(run())

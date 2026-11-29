@@ -2,11 +2,14 @@
 import json
 import re
 import sys
+import unicodedata
 
 MAX_LENGTH = 250
 MAX_COUNT = 10**12
-TOKEN = re.compile(r'\s*(?:(\d+(?:\.\d+)?|\.\d+)|([A-Za-z][A-Za-z0-9]*)|(\*\*|[+*/^(),!=\-]))', re.ASCII)
-FUNCTIONS = {'sqrt','abs','sin','cos','tan','asin','acos','atan','log','ln','exp','floor','ceil','factorial','binomial','sum','prod','integral','int','diff'}
+BINARY_LITERAL = re.compile(r'0[bB][01]{1,64}', re.ASCII)
+DECIMAL_LITERAL = re.compile(r'(?:\d+(?:\.\d+)?|\.\d+)', re.ASCII)
+TOKEN = re.compile(r'\s*(?:(0[bB][A-Za-z0-9_]*|\d+(?:\.\d+)?|\.\d+)|([A-Za-z][A-Za-z0-9]*)|(\*\*|[+*/%^(),!=\-]))', re.ASCII)
+FUNCTIONS = {'sqrt','abs','sin','cos','tan','asin','acos','atan','log','ln','exp','floor','ceil','factorial','binomial','sum','prod','integral','int','diff','mod'}
 CONSTANTS = {'pi','e','i'}
 VARIABLES = set('abcdefghjklmnopqrstuvwxyz') - CONSTANTS
 
@@ -15,7 +18,7 @@ class MathError(ValueError):
 
 
 def normalize(text):
-    text = text.strip()
+    text = ''.join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text.strip())
     # Allow one matching pair of Discord inline-code backticks.
     if text.startswith('`') and text.endswith('`'):
         text = text[1:-1].strip()
@@ -36,7 +39,10 @@ class Parser:
             m = TOKEN.match(text, pos)
             if not m:
                 raise MathError('Unsupported syntax. See /count help.')
-            self.tokens.append(next(g for g in m.groups() if g is not None))
+            token = next(g for g in m.groups() if g is not None)
+            if token.startswith(('0b', '0B')) and not BINARY_LITERAL.fullmatch(token):
+                raise MathError('Binary literals require 1–64 digits of 0 or 1 after 0b.')
+            self.tokens.append(token)
             pos = m.end()
         # Insert explicit multiplication tokens, never evaluate source code.
         # Known function names followed by '(' remain function calls.
@@ -44,10 +50,10 @@ class Parser:
         for token in self.tokens:
             if expanded:
                 prev = expanded[-1]
-                prev_number = bool(re.fullmatch(r'(?:\d+(?:\.\d+)?|\.\d+)', prev))
-                next_number = bool(re.fullmatch(r'(?:\d+(?:\.\d+)?|\.\d+)', token))
+                prev_number = bool(DECIMAL_LITERAL.fullmatch(prev) or BINARY_LITERAL.fullmatch(prev))
+                next_number = bool(DECIMAL_LITERAL.fullmatch(token) or BINARY_LITERAL.fullmatch(token))
                 prev_value = prev_number or prev in CONSTANTS or prev in VARIABLES or prev in (')', '!')
-                next_name = token in CONSTANTS or token in VARIABLES or token in FUNCTIONS
+                next_name = token in CONSTANTS or token in VARIABLES or (token in FUNCTIONS and token != 'mod')
                 if prev_value and (next_name or token == '(' or (next_number and prev in (')', '!'))):
                     expanded.append('*')
             expanded.append(token)
@@ -73,7 +79,9 @@ class Parser:
             node = ('unary',t,self.expr(30,depth+1))
         elif t == '(':
             node = self.expr(0,depth+1); self.expect(')')
-        elif re.fullmatch(r'(?:\d+(?:\.\d+)?|\.\d+)',t):
+        elif BINARY_LITERAL.fullmatch(t):
+            node = ('number', str(int(t, 2)))
+        elif DECIMAL_LITERAL.fullmatch(t):
             if len(t)>20: raise MathError('Numeric literal too large.')
             node = ('number',t)
         elif t in FUNCTIONS and self.peek()=='(':
@@ -92,7 +100,7 @@ class Parser:
             op=self.peek()
             if op=='!' and minimum<=50:
                 self.take(); node=('call','factorial',[node]); continue
-            prec={'+':10,'-':10,'*':20,'/':20,'^':40,'**':40}.get(op,-1)
+            prec={'+':10,'-':10,'*':20,'/':20,'%':20,'mod':20,'^':40,'**':40}.get(op,-1)
             if prec<minimum: break
             self.take()
             node=('binary',op,node,self.expr(prec if prec==40 else prec+1,depth+1))
@@ -120,6 +128,14 @@ def calculate(text):
     def bounded_int(value, limit):
         if value.is_Integer is not True or abs(value)>limit: raise MathError('Expected a bounded integer argument.')
         return int(value)
+    def modulo(a, b):
+        # Exact integer remainder, with the sign of the divisor (Python convention).
+        if a.is_Integer is not True or b.is_Integer is not True:
+            raise MathError('Modulo requires integer operands.')
+        if b.is_zero is True:
+            raise MathError('Modulo by zero.')
+        a, b = guard(a), guard(b)
+        return s.Integer(int(a) % int(b))
     def visit(node, env):
         kind=node[0]
         if kind=='number': return s.Rational(node[1])
@@ -134,6 +150,7 @@ def calculate(text):
             if op=='+': v=a+b
             elif op=='-': v=a-b
             elif op=='*': v=a*b
+            elif op in ('%', 'mod'): v=modulo(a,b)
             elif op=='/':
                 if b.is_zero is True: raise MathError('Division by zero.')
                 v=a/b
@@ -167,6 +184,9 @@ def calculate(text):
             if value.has(s.Integral): raise MathError('Integral could not be evaluated exactly.')
             return guard(value)
         vals=[visit(x,env) for x in args]
+        if name=='mod':
+            if len(vals)!=2: raise MathError('mod takes two arguments.')
+            return guard(modulo(*vals))
         if name=='factorial':
             if len(vals)!=1: raise MathError('factorial takes one argument.')
             n=bounded_int(vals[0],200)

@@ -71,3 +71,77 @@ def test_worker_reject_invalid_utf8():
     result=subprocess.run([sys.executable,'-I','-B',str(path)],input=b'\xff',
                           capture_output=True,timeout=6,check=True)
     assert not json.loads(result.stdout)['ok']
+
+
+@pytest.mark.parametrize('expression,expected', [
+    ('17 % 5',2), ('17 mod 5',2), ('mod(17,5)',2),
+    ('2^10 mod 7',2), ('25 % 7 = 4',4), ('-5 mod 3',1),
+    ('5 mod -3',-1), ('6 % 3',0), ('2+17%5*3',8),
+    ('20 mod 6 mod 2',0), ('17 mod (2+3)',2),
+    ('mod(17,5)+mod(19,4)',5), ('`17 mod 5`',2),
+    ('mod(sqrt(81),4)',1), ('100! % 7',0),
+])
+def test_modulo_values(expression,expected):
+    assert calculate(expression)['integer']==expected
+
+
+@pytest.mark.parametrize('expression', [
+    '10 mod 0', 'mod(10,0)', '10%0', '10%', 'mod(3)',
+    'mod(1,2,3)', '2.5 mod 2', 'mod(3,1.5)', 'pi % 2',
+    'mod(i,2)', '17 mod 5 = 3', '2mod(3,4)', '17 mod',
+])
+def test_modulo_reject(expression):
+    with pytest.raises(MathError): calculate(expression)
+
+
+def test_modulo_worker():
+    async def run():
+        e=Evaluator()
+        for expr in ('17 % 5','17 mod 5','mod(17,5)'):
+            assert (await e.evaluate(expr))['integer']==2
+        assert not (await e.evaluate('mod(17,0)'))['ok']
+        assert e.active==0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('expression,expected', [
+    ('0b101',5), ('0B1010',10), ('0b0001',1), ('0b0',0),
+    ('1010',1010), ('0b101 + 0b11',8), ('0b1010 mod 3',1),
+    ('0b1010 = 10',10), ('0b1010 % 0b11',1),
+    ('mod(0b1010,0b11)',1), ('0b11^2',9), ('-0b101',-5),
+    ('0b11(2+1)',9), ('(2)0b11',6), ('0b11*pi/pi',3),
+    ('sqrt(0b10000)',4), ('`0b1010`',10),
+    ('0b'+'1'*64,None), ('0b'+'1'*64+' % 10',5),
+    ('0b'+'0'*63+'1',1),
+])
+def test_binary_values(expression,expected):
+    assert calculate(expression)['integer']==expected
+
+
+@pytest.mark.parametrize('expression', [
+    '0b', '0B', '0b102', '0b2', '0b101foo', '0b10_01',
+    '0b101.0', '0b1 0b1', '0b'+'1'*65, '0b11=4',
+    '0b11%0b0', '0b11.1',
+])
+def test_binary_reject(expression):
+    with pytest.raises(MathError): calculate(expression)
+
+
+def test_binary_fast_path_and_worker(monkeypatch):
+    async def run():
+        e=Evaluator()
+        original=asyncio.create_subprocess_exec
+        async def forbidden(*args,**kwargs):
+            raise AssertionError('Standalone binary should not start a worker')
+        monkeypatch.setattr(asyncio,'create_subprocess_exec',forbidden)
+        assert (await e.evaluate('0b1010'))['integer']==10
+        assert (await e.evaluate('0B1010'))['integer']==10
+        assert (await e.evaluate('1010'))['integer']==1010
+        assert (await e.evaluate('0b'+'1'*64))['integer'] is None
+        monkeypatch.setattr(asyncio,'create_subprocess_exec',original)
+        assert (await e.evaluate('0b101+0b11'))['integer']==8
+        assert (await e.evaluate('0b1010 mod 3'))['integer']==1
+        assert not (await e.evaluate('0b102'))['ok']
+        assert not (await e.evaluate('0b'+'1'*65))['ok']
+        assert e.active==0
+    asyncio.run(run())
