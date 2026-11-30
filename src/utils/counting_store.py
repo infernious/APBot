@@ -61,6 +61,10 @@ class CountingStore:
         self.collection=database['counting']
 
     async def read(self,guild_id,channel_id):
+        key=f'{guild_id}:{channel_id}'
+        state=await self.collection.find_one({'_id':key})
+        if state is not None: return state
+        # Initialize only a missing game. Existing games need one read, not an upsert plus a read.
         from pymongo.errors import DuplicateKeyError
         default=initial(guild_id,channel_id)
         try:

@@ -1,5 +1,6 @@
 """AP Students mathematical counting game. Only acts in the configured channel."""
 import asyncio
+from collections import deque
 import logging
 import re
 import time
@@ -17,6 +18,9 @@ log=logging.getLogger(__name__)
 GUILD_IDS=get_command_guild_ids(load_optional_config())
 MOD_ROLES={'Trial Chat Moderator','Chat Moderator','Lead Moderator','Moderator','Admin'}
 NO_MENTIONS=nextcord.AllowedMentions.none()
+MAX_PENDING_COUNTS=32
+REACTION_QUEUE_SIZE=128
+ANNOUNCEMENT_QUEUE_SIZE=64
 
 HELP = '''**How to Play**
 Start at **1** and take turns. Send a number or an expression equal to the next number.
@@ -109,6 +113,54 @@ def looks_like_math(text):
     return bool(re.match(r'\s*(?:[\d.(+\-−π√ℯⅈ]|(?:pi|e|i|sqrt|abs|sin|cos|tan|asin|acos|atan|log|ln|exp|floor|ceil|factorial|binomial|sum|prod|integral|int|diff|mod)\b)',text,re.I))
 
 
+class FeedbackLane:
+    """Bounded FIFO for best-effort Discord I/O, never awaited under the game lock."""
+    def __init__(self,name,limit):
+        self.name=name
+        self.limit=limit
+        self.items=deque()
+        self.worker=None
+        self.closed=False
+        self.last_warning=float('-inf')
+
+    def submit(self,callback,*args,**kwargs):
+        # No await: enqueue in commit order before releasing the game lock.
+        if self.closed or len(self.items)>=self.limit:
+            now=time.monotonic()
+            if now-self.last_warning>=10:
+                log.warning('Counting %s feedback unavailable/full; notification skipped',self.name)
+                self.last_warning=now
+            return None
+        done=asyncio.get_running_loop().create_future()
+        self.items.append((callback,args,kwargs,done,time.monotonic()))
+        if self.worker is None or self.worker.done():
+            self.worker=asyncio.create_task(self.drain())
+        return done
+
+    async def drain(self):
+        while self.items:
+            callback,args,kwargs,done,queued_at=self.items.popleft()
+            started=time.monotonic()
+            success=False
+            try:
+                await callback(*args,**kwargs)
+                success=True
+            except Exception:
+                # A failed notification must not roll back committed game state.
+                log.exception('Counting %s feedback failed',self.name)
+            finally:
+                if not done.done(): done.set_result(success)
+                log.debug('Counting %s feedback: queue=%.3fs delivery=%.3fs',
+                          self.name,started-queued_at,time.monotonic()-started)
+
+    def close(self):
+        self.closed=True
+        while self.items:
+            _,_,_,done,_=self.items.popleft()
+            if not done.done(): done.set_result(False)
+        if self.worker is not None and not self.worker.done(): self.worker.cancel()
+
+
 class Counting(commands.Cog):
     def __init__(self,bot):
         self.bot=bot
@@ -119,6 +171,13 @@ class Counting(commands.Cog):
         self.store=CountingStore(bot.db.base_db.database)
         self.pending=0
         self.test_times={}
+        self.reactions=FeedbackLane('reaction',REACTION_QUEUE_SIZE)
+        self.announcements=FeedbackLane('announcement',ANNOUNCEMENT_QUEUE_SIZE)
+        self.last_overload_warning=float('-inf')
+
+    def cog_unload(self):
+        self.reactions.close()
+        self.announcements.close()
 
     def guild_allowed(self,guild):
         return guild is not None and str(guild.id)==str(self.bot.config.get('guild_id'))
@@ -144,10 +203,8 @@ class Counting(commands.Cog):
         try: await message.channel.send(text,allowed_mentions=NO_MENTIONS,delete_after=12)
         except nextcord.HTTPException: log.warning('Counting notice failed')
 
-    async def celebrate(self,message,number,text):
-        # Only called after a successful CAS. Notification failure never changes game state.
-        milestone=milestone_reply(number,text)
-        encounter=roll_encounter()
+    async def celebrate(self,message,milestone,encounter):
+        # Rewards are selected once, after CAS, before enqueueing Discord I/O.
         if milestone:
             try:
                 await message.reply(milestone,mention_author=False,allowed_mentions=NO_MENTIONS)
@@ -161,6 +218,51 @@ class Counting(commands.Cog):
             except nextcord.HTTPException:
                 log.warning('Counting encounter reply failed for %s',message.id)
 
+    def queue_feedback(self,lane,callback,*args,**kwargs):
+        future=lane.submit(callback,*args,**kwargs)
+        return [future] if future is not None else []
+
+    async def process_count(self,message,text):
+        """Called under the shared lock. Only evaluation and DB I/O may block it."""
+        started=time.monotonic()
+        result=await self.evaluator.evaluate(text)
+        evaluated=time.monotonic()
+        if not result['ok'] or result.get('integer') is None:
+            return (self.queue_feedback(self.reactions,self.react,message,'⚠️')+
+                    self.queue_feedback(self.announcements,self.notice,message,
+                        'Not counted. '+result.get('error','Use an exact integer within the supported range.')+' Try `/test`.'))
+        number=result['integer']
+        for _ in range(3):
+            old=await self.store.read(message.guild.id,message.channel.id)
+            accepted_number=contextual_count(text,number,old['count']+1)
+            action,new,stats=apply_count(old,accepted_number,message.author.id,message.id,time.time())
+            if action=='duplicate': return []
+            if await self.store.commit(old,new): break
+        else:
+            return self.queue_feedback(self.announcements,self.notice,message,
+                'Count not recorded because the game changed concurrently. Try again.')
+        log.debug('Counting state: evaluation=%.3fs database=%.3fs',
+                  evaluated-started,time.monotonic()-evaluated)
+        if action=='accepted':
+            feedback=self.queue_feedback(self.reactions,self.react,message,'✅')
+            milestone=milestone_reply(new['count'],text)
+            encounter=roll_encounter()
+            if milestone or encounter:
+                feedback+=self.queue_feedback(self.announcements,self.celebrate,message,milestone,encounter)
+            if stats['record']:
+                feedback+=self.queue_feedback(self.announcements,message.channel.send,
+                    f"New all-time counting record: **{new['count']:,}**!",allowed_mentions=NO_MENTIONS)
+            return feedback
+        description=('The same member counted twice in a row.' if stats['reason']=='same_user' else f"Expected **{stats['expected']:,}**, but received **{stats['received']:,}**.")
+        embed=Embed(title='Count ruined!',description=description,color=0xED4245)
+        embed.add_field(name='Final count',value=f"{stats['count']:,}")
+        embed.add_field(name='All-time record',value=f"{stats['record']:,}")
+        embed.add_field(name='Participants',value=str(stats['participants']))
+        embed.add_field(name='Streak duration',value=duration(stats['duration']))
+        embed.set_footer(text='Restart from 1! Use /count help to explore supported math functions.')
+        return (self.queue_feedback(self.reactions,self.react,message,'❌')+
+                self.queue_feedback(self.announcements,message.channel.send,embed=embed,allowed_mentions=NO_MENTIONS))
+
     @commands.Cog.listener()
     async def on_message(self,message):
         if not self.is_channel(message) or message.author.bot or getattr(message,'webhook_id',None): return
@@ -170,46 +272,29 @@ class Counting(commands.Cog):
             try: await message.delete()
             except nextcord.HTTPException: log.warning('Could not remove non-counting message %s',message.id)
             return
-        if self.pending>=12:
-            await self.react(message,'⚠️')
+        if self.pending>=MAX_PENDING_COUNTS:
+            now=time.monotonic()
+            if now-self.last_overload_warning>=10:
+                log.warning('Counting state queue full; count skipped')
+                self.last_overload_warning=now
+            feedback=self.queue_feedback(self.reactions,self.react,message,'⚠️')
+            if feedback: await asyncio.gather(*feedback)
             return
         self.pending+=1
+        queued_at=time.monotonic()
+        feedback=[]
         try:
             async with self.lock:
-                result=await self.evaluator.evaluate(text)
-                if not result['ok'] or result.get('integer') is None:
-                    await self.react(message,'⚠️')
-                    await self.notice(message,'Not counted. '+result.get('error','Use an exact integer within the supported range.')+' Try `/test`.')
-                    return
-                number=result['integer']
-                for _ in range(3):
-                    old=await self.store.read(message.guild.id,message.channel.id)
-                    accepted_number=contextual_count(text,number,old['count']+1)
-                    action,new,stats=apply_count(old,accepted_number,message.author.id,message.id,time.time())
-                    if action=='duplicate': return
-                    if await self.store.commit(old,new): break
-                else:
-                    await self.notice(message,'Count not recorded because the game changed concurrently. Try again.'); return
-                if action=='accepted':
-                    await self.react(message,'✅')
-                    await self.celebrate(message,new['count'],text)
-                    if stats['record']:
-                        await message.channel.send(f"New all-time counting record: **{new['count']:,}**!",allowed_mentions=NO_MENTIONS)
-                else:
-                    await self.react(message,'❌')
-                    description=('The same member counted twice in a row.' if stats['reason']=='same_user' else f"Expected **{stats['expected']:,}**, but received **{stats['received']:,}**.")
-                    embed=Embed(title='Count ruined!',description=description,color=0xED4245)
-                    embed.add_field(name='Final count',value=f"{stats['count']:,}")
-                    embed.add_field(name='All-time record',value=f"{stats['record']:,}")
-                    embed.add_field(name='Participants',value=str(stats['participants']))
-                    embed.add_field(name='Streak duration',value=duration(stats['duration']))
-                    embed.set_footer(text='Restart from 1! Use /count help to explore supported math functions.')
-                    await message.channel.send(embed=embed,allowed_mentions=NO_MENTIONS)
+                log.debug('Counting lock wait=%.3fs',time.monotonic()-queued_at)
+                feedback=await self.process_count(message,text)
         except Exception:
             log.exception('Counting message processing failed')
-            await self.notice(message,'Counting could not finish processing this message. Ask a moderator if the state looks wrong.')
+            feedback=self.queue_feedback(self.announcements,self.notice,message,
+                'Counting could not finish processing this message. Ask a moderator if the state looks wrong.')
         finally:
+            # Discord I/O does not consume a slot in the state-processing backlog.
             self.pending-=1
+        if feedback: await asyncio.gather(*feedback)
 
     @slash_command(name='test',description='Privately evaluate a mathematical expression',guild_ids=GUILD_IDS)
     async def math_test(self,inter:Interaction,expression:str=SlashOption(description='Mathematical expression',required=True)):
@@ -256,14 +341,17 @@ class Counting(commands.Cog):
             async with self.lock:
                 old=await self.store.read(inter.guild.id,inter.channel_id)
                 new=apply_restore(old,number,inter.user.id,reason,time.time())
-                if not await self.store.commit(old,new):
-                    return await inter.followup.send('Count changed concurrently. Retry the command.',ephemeral=True)
-                embed=Embed(title='Count Restored',description=f"Previous count: **{old['count']:,}**\nRestored count: **{number:,}**\nNext number: **{number+1:,}**",color=0x57F287)
-                embed.add_field(name='Reason',value=reason,inline=False)
-                embed.add_field(name='Restored by',value=inter.user.mention)
-                try: await inter.channel.send(embed=embed,allowed_mentions=NO_MENTIONS)
-                except nextcord.HTTPException:
-                    return await inter.followup.send('Count restored in MongoDB, but the public announcement failed.',ephemeral=True)
+                committed=await self.store.commit(old,new)
+                announcement=None
+                if committed:
+                    embed=Embed(title='Count Restored',description=f"Previous count: **{old['count']:,}**\nRestored count: **{number:,}**\nNext number: **{number+1:,}**",color=0x57F287)
+                    embed.add_field(name='Reason',value=reason,inline=False)
+                    embed.add_field(name='Restored by',value=inter.user.mention)
+                    announcement=self.announcements.submit(inter.channel.send,embed=embed,allowed_mentions=NO_MENTIONS)
+            if not committed:
+                return await inter.followup.send('Count changed concurrently. Retry the command.',ephemeral=True)
+            if announcement is None or not await announcement:
+                return await inter.followup.send('Count restored in MongoDB, but the public announcement failed.',ephemeral=True)
             await inter.followup.send('Count restored.',ephemeral=True)
         except ValueError as error:
             await inter.followup.send(str(error),ephemeral=True)
