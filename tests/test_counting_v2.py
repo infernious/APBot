@@ -208,3 +208,129 @@ def test_discord_reply_failure_does_not_undo_count(cog_module,monkeypatch):
         assert cog.store.state['count']==21 and cog.store.commits==1
         assert message.reply.await_count==2
     asyncio.run(run())
+
+
+def test_slow_reaction_does_not_block_state_or_rewards(cog_module,monkeypatch):
+    mod=cog_module
+    async def run():
+        cog=make_game(mod,20)
+        first=make_message('21',101,20)
+        second=make_message('22',102,10)
+        entered=asyncio.Event(); release=asyncio.Event(); second_saved=asyncio.Event()
+        async def slow_reaction(*args):
+            entered.set(); await release.wait()
+        first.add_reaction.side_effect=slow_reaction
+        commit=cog.store.commit
+        async def observe_commit(old,new):
+            result=await commit(old,new)
+            if new['count']==22: second_saved.set()
+            return result
+        cog.store.commit=observe_commit
+        roll=Mock(return_value=encounter_for_roll(0)); monkeypatch.setattr(mod,'roll_encounter',roll)
+        a=asyncio.create_task(cog.on_message(first))
+        await asyncio.wait_for(entered.wait(),1)
+        b=asyncio.create_task(cog.on_message(second))
+        try:
+            await asyncio.wait_for(second_saved.wait(),1)
+            assert cog.store.state['count']==22 and cog.pending==0
+            assert not cog.lock.locked()
+            first.add_reaction.assert_awaited_once_with('✅')
+            # The second reaction stays ordered behind the first, but rewards don't.
+            second.add_reaction.assert_not_awaited()
+            for _ in range(10):
+                if second.reply.await_count: break
+                await asyncio.sleep(0)
+            assert second.reply.await_count==1
+            assert roll.call_count==2
+        finally:
+            release.set(); await asyncio.wait_for(asyncio.gather(a,b),1)
+        second.add_reaction.assert_awaited_once_with('✅')
+    asyncio.run(run())
+
+
+def test_slow_reward_does_not_block_next_count_or_reaction(cog_module,monkeypatch):
+    mod=cog_module
+    async def run():
+        cog=make_game(mod,20)
+        first=make_message('21',101,20); second=make_message('22',102,10)
+        entered=asyncio.Event(); release=asyncio.Event(); reacted=asyncio.Event()
+        async def slow_reply(*args,**kwargs):
+            entered.set(); await release.wait()
+        async def mark_reaction(*args): reacted.set()
+        first.reply.side_effect=slow_reply; second.add_reaction.side_effect=mark_reaction
+        monkeypatch.setattr(mod,'roll_encounter',lambda:encounter_for_roll(0))
+        a=asyncio.create_task(cog.on_message(first))
+        await asyncio.wait_for(entered.wait(),1)
+        b=asyncio.create_task(cog.on_message(second))
+        try:
+            await asyncio.wait_for(reacted.wait(),1)
+            assert cog.store.state['count']==22 and cog.pending==0
+            second.reply.assert_not_awaited()
+        finally:
+            release.set(); await asyncio.wait_for(asyncio.gather(a,b),1)
+        assert second.reply.await_count==1
+    asyncio.run(run())
+
+
+def test_feedback_lane_is_bounded_fifo_and_recovers_from_failure(cog_module):
+    async def run():
+        lane=cog_module.FeedbackLane('test',2)
+        entered=asyncio.Event(); release=asyncio.Event(); order=[]
+        async def deliver(n):
+            order.append(n)
+            if n==1:
+                entered.set(); await release.wait()
+                raise RuntimeError('mock Discord failure')
+        a=lane.submit(deliver,1)
+        await asyncio.wait_for(entered.wait(),1)
+        b=lane.submit(deliver,2); c=lane.submit(deliver,3)
+        assert lane.submit(deliver,4) is None
+        release.set()
+        assert await asyncio.wait_for(asyncio.gather(a,b,c),1)==[False,True,True]
+        assert order==[1,2,3]
+        d=lane.submit(deliver,5)
+        assert await asyncio.wait_for(d,1) is True
+        assert order==[1,2,3,5]
+    asyncio.run(run())
+
+
+def test_feedback_lane_unload_releases_waiters(cog_module):
+    async def run():
+        lane=cog_module.FeedbackLane('test',2)
+        entered=asyncio.Event()
+        async def blocked():
+            entered.set(); await asyncio.Event().wait()
+        a=lane.submit(blocked)
+        await asyncio.wait_for(entered.wait(),1)
+        b=lane.submit(blocked)
+        lane.close()
+        assert await asyncio.wait_for(asyncio.gather(a,b),1)==[False,False]
+        assert lane.submit(blocked) is None
+        assert not lane.items
+    asyncio.run(run())
+
+
+def test_restore_does_not_hold_lock_during_announcement(cog_module,monkeypatch):
+    mod=cog_module
+    async def run():
+        cog=make_game(mod,0)
+        cog.store.state['record']=20
+        entered=asyncio.Event(); release=asyncio.Event(); reacted=asyncio.Event()
+        async def slow_send(*args,**kwargs):
+            entered.set(); await release.wait()
+        async def mark_reaction(*args): reacted.set()
+        inter=NS(guild=NS(id=1),channel_id=2,channel=NS(send=AsyncMock(side_effect=slow_send)),
+                 user=NS(id=99,mention='<@99>',guild_permissions=NS(administrator=True)),
+                 response=NS(defer=AsyncMock()),followup=NS(send=AsyncMock()))
+        monkeypatch.setattr(mod,'roll_encounter',lambda:None)
+        a=asyncio.create_task(cog.restore(inter,10,'test'))
+        await asyncio.wait_for(entered.wait(),1)
+        m=make_message('11',101,20); m.add_reaction.side_effect=mark_reaction
+        b=asyncio.create_task(cog.on_message(m))
+        try:
+            await asyncio.wait_for(reacted.wait(),1)
+            assert cog.store.state['count']==11
+        finally:
+            release.set(); await asyncio.wait_for(asyncio.gather(a,b),1)
+        inter.followup.send.assert_awaited_once_with('Count restored.',ephemeral=True)
+    asyncio.run(run())

@@ -54,3 +54,39 @@ def test_zero_restore_preserves_record():
     _,s,_=play(initial(1,2),1,10,100)
     r=apply_restore(s,0,99,'reset',101)
     assert r['record']==1 and r['count']==0
+
+
+def test_existing_game_read_skips_upsert():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    from utils.counting_store import CountingStore
+    async def run():
+        state=initial(1,2)
+        collection=SimpleNamespace(find_one=AsyncMock(return_value=state),update_one=AsyncMock())
+        store=CountingStore({'counting':collection})
+        assert await store.read(1,2)==state
+        collection.find_one.assert_awaited_once_with({'_id':'1:2'})
+        collection.update_one.assert_not_awaited()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('race',[False,True])
+def test_missing_game_initializes_safely(monkeypatch,race):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from types import ModuleType, SimpleNamespace
+    from utils.counting_store import CountingStore
+    errors=ModuleType('pymongo.errors')
+    class DuplicateKeyError(Exception): pass
+    errors.DuplicateKeyError=DuplicateKeyError
+    monkeypatch.setitem(sys.modules,'pymongo.errors',errors)
+    async def run():
+        state=initial(1,2)
+        collection=SimpleNamespace(find_one=AsyncMock(side_effect=[None,state]),
+            update_one=AsyncMock(side_effect=DuplicateKeyError() if race else None))
+        store=CountingStore({'counting':collection})
+        assert await store.read(1,2)==state
+        collection.update_one.assert_awaited_once_with({'_id':'1:2'},{'$setOnInsert':state},upsert=True)
+        assert collection.find_one.await_count==2
+    asyncio.run(run())
