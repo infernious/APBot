@@ -406,6 +406,8 @@ class BaseDatabase(metaclass=SingletonMeta):
         deleted["infraction_moderator_references_anonymized"] = (
             await self._anonymize_infraction_moderator_references(user_id)
         )
+        from utils.counting_store import CountingStore
+        deleted["counting_player_data"] = await CountingStore(self.database).erase_player_data(user_id)
         return deleted
 
     async def _anonymize_infraction_moderator_references(self, user_id: int) -> int:

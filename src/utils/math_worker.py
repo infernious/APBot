@@ -8,8 +8,8 @@ MAX_LENGTH = 250
 MAX_COUNT = 10**12
 BINARY_LITERAL = re.compile(r'0[bB][01]{1,64}', re.ASCII)
 DECIMAL_LITERAL = re.compile(r'(?:\d+(?:\.\d+)?|\.\d+)', re.ASCII)
-TOKEN = re.compile(r'\s*(?:(0[bB][A-Za-z0-9_]*|\d+(?:\.\d+)?|\.\d+)|([A-Za-z][A-Za-z0-9]*)|(\*\*|[+*/%^(),!=\-]))', re.ASCII)
-FUNCTIONS = {'sqrt','abs','sin','cos','tan','asin','acos','atan','log','ln','exp','floor','ceil','factorial','binomial','sum','prod','integral','int','diff','mod'}
+TOKEN = re.compile(r'\s*(?:(0[bB][A-Za-z0-9_]*|\d+(?:\.\d+)?|\.\d+)|([A-Za-z][A-Za-z0-9]*)|(\*\*|!{2,}|[+*/%^(),!?=\-]))', re.ASCII)
+FUNCTIONS = {'sqrt','abs','sin','cos','tan','asin','acos','atan','log','ln','exp','floor','ceil','factorial','factorial2','termial','binomial','sum','prod','integral','int','diff','mod'}
 CONSTANTS = {'pi','e','i'}
 VARIABLES = set('abcdefghjklmnopqrstuvwxyz') - CONSTANTS
 
@@ -52,9 +52,9 @@ class Parser:
                 prev = expanded[-1]
                 prev_number = bool(DECIMAL_LITERAL.fullmatch(prev) or BINARY_LITERAL.fullmatch(prev))
                 next_number = bool(DECIMAL_LITERAL.fullmatch(token) or BINARY_LITERAL.fullmatch(token))
-                prev_value = prev_number or prev in CONSTANTS or prev in VARIABLES or prev in (')', '!')
+                prev_value = prev_number or prev in CONSTANTS or prev in VARIABLES or prev in (')', '!', '!!', '?')
                 next_name = token in CONSTANTS or token in VARIABLES or (token in FUNCTIONS and token != 'mod')
-                if prev_value and (next_name or token == '(' or (next_number and prev in (')', '!'))):
+                if prev_value and (next_name or token == '(' or (next_number and prev in (')', '!', '!!', '?'))):
                     expanded.append('*')
             expanded.append(token)
         self.tokens = expanded
@@ -98,8 +98,8 @@ class Parser:
             raise MathError('Unknown name or unsupported syntax.')
         while True:
             op=self.peek()
-            if op=='!' and minimum<=50:
-                self.take(); node=('call','factorial',[node]); continue
+            if op in ('!', '!!', '?') and minimum<=50:
+                self.take(); node=('call',{'!':'factorial','!!':'factorial2','?':'termial'}[op],[node]); continue
             prec={'+':10,'-':10,'*':20,'/':20,'%':20,'mod':20,'^':40,'**':40}.get(op,-1)
             if prec<minimum: break
             self.take()
@@ -115,8 +115,8 @@ class Parser:
 
 
 def calculate(text):
-    import sympy as s
     left,right=Parser(text).parse()
+    import sympy as s
     constants={'pi':s.pi,'e':s.E,'i':s.I}
     calls={'sqrt':s.sqrt,'abs':s.Abs,'sin':s.sin,'cos':s.cos,'tan':s.tan,'asin':s.asin,'acos':s.acos,'atan':s.atan,'log':s.log,'ln':s.log,'exp':s.exp,'floor':s.floor,'ceil':s.ceiling}
     def guard(value):
@@ -192,6 +192,11 @@ def calculate(text):
             n=bounded_int(vals[0],200)
             if n<0: raise MathError('Factorial requires a nonnegative integer.')
             return guard(s.factorial(n))
+        if name in ('factorial2','termial'):
+            if len(vals)!=1: raise MathError(f'{name} takes one argument.')
+            n=bounded_int(vals[0],200 if name=='factorial2' else MAX_COUNT)
+            if n<0: raise MathError(f'{name} requires a nonnegative integer.')
+            return guard(s.factorial2(n) if name=='factorial2' else s.Integer(n*(n+1)//2))
         if name=='binomial':
             if len(vals)!=2: raise MathError('binomial takes two arguments.')
             n,k=(bounded_int(x,500) for x in vals)
@@ -220,7 +225,11 @@ def main():
     # Unix resource limits apply before importing SymPy. The parent enforces a wall timeout on all OSes.
     if sys.platform.startswith('linux'):
         import resource
-        resource.setrlimit(resource.RLIMIT_CPU,(3,4))
+        import os
+        try: os.nice(10)
+        except OSError: pass
+        cpu_seconds=2 if "--counting" in sys.argv[1:] else 3
+        resource.setrlimit(resource.RLIMIT_CPU,(cpu_seconds,cpu_seconds+1))
         resource.setrlimit(resource.RLIMIT_AS,(512*1024*1024,512*1024*1024))
         resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     try:

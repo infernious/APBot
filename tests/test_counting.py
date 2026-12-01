@@ -66,7 +66,7 @@ def test_existing_game_read_skips_upsert():
         collection=SimpleNamespace(find_one=AsyncMock(return_value=state),update_one=AsyncMock())
         store=CountingStore({'counting':collection})
         assert await store.read(1,2)==state
-        collection.find_one.assert_awaited_once_with({'_id':'1:2'})
+        collection.find_one.assert_awaited_once_with({'_id':'1:2'},{'players':0})
         collection.update_one.assert_not_awaited()
     asyncio.run(run())
 
