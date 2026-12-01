@@ -34,7 +34,7 @@ def test_words(text,number):
     assert parse_number_word(text)==number
 
 @pytest.mark.parametrize('text', ['hello','I have two','two + two','one hundred bananas',
-    'one thousand','one-','twenty--one','twenty - one','one!','one two','`one','one`',
+    'one thousand bananas','one-','twenty--one','twenty - one','one!','one two','`one','one`',
     '0b101','9+10','one hundred and','one'*100,'二十一個','un deux','cent cents'])
 def test_not_words(text):
     assert parse_number_word(text) is None
@@ -102,7 +102,7 @@ def test_exact_disjoint_odds():
 def test_help_public_scope():
     tree=ast.parse((ROOT/'src/cogs/counting.py').read_text(encoding='utf-8'))
     help_text=next(n.value.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='HELP' for t in n.targets))
-    for word in ('0b1010','mod(a,b)','Spanish','Arabic','Hindi','Chinese/Japanese','0–999'):
+    for word in ('0b1010','mod(a,b)','Spanish','Arabic','Hindi','Chinese/Japanese','0–2,000'):
         assert word in help_text
     for secret in ('easter','milestone','encounter','pirate','mythical','9 + 10'):
         assert secret not in help_text.casefold()
@@ -138,7 +138,7 @@ def make_game(mod, count, last_user=10):
     cog=mod.Counting(bot)
     class Store:
         def __init__(self): self.state=state; self.commits=0
-        async def read(self,*args): return deepcopy(self.state)
+        async def read(self,*args,**kwargs): return deepcopy(self.state)
         async def commit(self,old,new): self.state=deepcopy(new); self.commits+=1; return True
     cog.store=Store()
     return cog
@@ -207,6 +207,7 @@ def test_discord_reply_failure_does_not_undo_count(cog_module,monkeypatch):
         await cog.on_message(message)
         assert cog.store.state['count']==21 and cog.store.commits==1
         assert message.reply.await_count==2
+        assert cog.store.state['_player_event']['encounter']=='mythical'
     asyncio.run(run())
 
 
@@ -333,4 +334,132 @@ def test_restore_does_not_hold_lock_during_announcement(cog_module,monkeypatch):
         finally:
             release.set(); await asyncio.wait_for(asyncio.gather(a,b),1)
         inter.followup.send.assert_awaited_once_with('Count restored.',ephemeral=True)
+    asyncio.run(run())
+
+
+def test_forgiven_duplicate_gets_no_roll_or_stats(cog_module,monkeypatch):
+    async def run():
+        mod=cog_module; cog=make_game(mod,20)
+        roll=Mock(return_value=encounter_for_roll(0)); monkeypatch.setattr(mod,'roll_encounter',roll)
+        first=make_message('21',(1000<<22)+1,20)
+        duplicate=make_message('twenty-one',(1500<<22)+1,30)
+        next_count=make_message('22',(1600<<22)+1,30)
+        # Use real digit and number-word fast paths; no subprocess is needed.
+        await cog.on_message(first)
+        assert cog.store.state['_player_event']['encounter']=='mythical'
+        await cog.on_message(duplicate)
+        assert cog.store.state['count']==21 and '_player_event' not in cog.store.state
+        duplicate.add_reaction.assert_awaited_once_with('↩️')
+        duplicate.reply.assert_not_awaited()
+        assert roll.call_count==1
+        await cog.on_message(next_count)
+        assert cog.store.state['count']==22 and roll.call_count==2
+    asyncio.run(run())
+
+
+def test_ambiguous_number_avoids_math_worker_and_reset(cog_module):
+    async def run():
+        cog=make_game(cog_module,20)
+        cog.evaluator.evaluate=AsyncMock(side_effect=AssertionError('should not spawn'))
+        for text in ('ni','shi','ja:two','ja:nijuugo'):
+            invalid=await cog.evaluate_expression(text)
+            assert not invalid['ok']
+        msg=make_message('ni')
+        await cog.on_message(msg)
+        assert cog.store.state['count']==20 and cog.store.commits==0
+        msg.add_reaction.assert_awaited_once_with('⚠️')
+        cog.evaluator.evaluate.assert_not_awaited()
+    asyncio.run(run())
+
+
+def test_removed_count_commands(cog_module):
+    cog=make_game(cog_module,1)
+    for command in ('count_language','count_languages','count_collection','count_encounters'):
+        assert not hasattr(cog,command)
+
+
+@pytest.mark.parametrize('page,rows,personal,total,expected',[
+    (1,[{'user_id':str(i*10),'correct':4000-i*100,'resets':100} for i in range(1,11)],
+     {'rank':1,'correct':3900,'resets':100},24,'**#1** | **3,900** counts | 97.5% accuracy'),
+    (2,[{'user_id':'20','correct':3,'resets':1}],
+     {'rank':24,'correct':1,'resets':0},24,'**#24** | **1** count | 100.0% accuracy'),
+    (3,[],None,12,'Unranked'),
+    (1,[],None,0,'Unranked'),
+])
+def test_public_count_leaderboard_accuracy(cog_module,monkeypatch,page,rows,personal,total,expected):
+    async def run():
+        cog=make_game(cog_module,1)
+        cog.store.leaderboard=AsyncMock(return_value={'rows':rows,'personal':personal,'total':total})
+        footer=Mock(); field=Mock()
+        monkeypatch.setattr(cog_module.Embed,'set_footer',footer)
+        monkeypatch.setattr(cog_module.Embed,'add_field',field)
+        inter=NS(guild=NS(id=1),user=NS(id=10),response=NS(send_message=AsyncMock()))
+        await cog.count_leaderboard(inter,page)
+        inter.response.send_message.assert_awaited_once()
+        cog.store.leaderboard.assert_awaited_once_with(1,2,page,user_id=10)
+        data=inter.response.send_message.await_args.kwargs
+        assert data['ephemeral'] is False and data['allowed_mentions'] is cog_module.NO_MENTIONS
+        assert data['embed'].title=='🏆 Counting Leaderboard'
+        fields=[c.kwargs for c in field.call_args_list]
+        assert fields[-1]=={'name':'Your Rank','value':expected,'inline':False}
+        if rows:
+            assert [f['name'] for f in fields]==['Player','Counts','Accuracy','Your Rank']
+            assert all(len(f['value'].splitlines())==len(rows) and f['inline'] for f in fields[:3])
+            if page==1:
+                assert fields[0]['value'].splitlines()[:3]==['🥇 <@10>','🥈 <@20>','🥉 <@30>']
+                assert fields[0]['value'].splitlines()[-1]=='**10.** <@100>'
+            else:
+                assert fields[0]['value']=='**11.** <@20>'
+                assert fields[2]['value']=='75.0%'
+        else:
+            assert data['embed'].description=='No players on this page yet.'
+        footer.assert_called_once_with(text=f'Page {page} / {max(1,(total+9)//10):,}')
+    asyncio.run(run())
+
+
+def test_language_documentation_in_help(cog_module,monkeypatch):
+    async def run():
+        cog=make_game(cog_module,1)
+        field=Mock()
+        monkeypatch.setattr(cog_module.Embed,'add_field',field)
+        inter=NS(response=NS(send_message=AsyncMock()))
+        await cog.count_help(inter)
+        help_embed=inter.response.send_message.await_args.kwargs['embed']
+        language_field=field.call_args.kwargs
+        assert language_field['name']==f'Supported languages ({len(cog_module.LANGUAGES)})'
+        assert set(language_field['value'].split(', '))==set(cog_module.LANGUAGES.values())
+        assert len(language_field['value'].encode('utf-16-le'))//2<=1024
+        assert len(help_embed.description.encode('utf-16-le'))//2<=4096
+        assert len((help_embed.title+help_embed.description+language_field['name']+language_field['value']).encode('utf-16-le'))//2<=6000
+        assert '/count language' not in help_embed.description
+        assert '/count collection' not in help_embed.description
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('current,expected',[(0,'1'),(25,'26'),(14641,'14,642'),(10**12,'Maximum reached')])
+def test_current_count_private_read_only(cog_module,current,expected):
+    async def run():
+        cog=make_game(cog_module,current)
+        cog.store.current=AsyncMock(return_value={'count':current,'record':current})
+        inter=NS(guild=NS(id=1),response=NS(defer=AsyncMock()),followup=NS(send=AsyncMock()))
+        await cog.count_current(inter)
+        cog.store.current.assert_awaited_once_with(1,2)
+        inter.response.defer.assert_awaited_once_with(ephemeral=True)
+        data=inter.followup.send.await_args.kwargs
+        assert data['ephemeral'] is True
+        assert f'**Current count (last accepted):** {current:,}' in data['embed'].description
+        assert f'**Next expected number:** {expected}' in data['embed'].description
+        assert data['embed'].description==f'**Current count (last accepted):** {current:,}\n**Next expected number:** {expected}'
+        assert cog.store.commits==0
+    asyncio.run(run())
+
+
+def test_current_count_unconfigured(cog_module):
+    async def run():
+        cog=make_game(cog_module,1)
+        cog.store.current=AsyncMock()
+        inter=NS(guild=NS(id=999),response=NS(send_message=AsyncMock()))
+        await cog.count_current(inter)
+        cog.store.current.assert_not_awaited()
+        assert inter.response.send_message.await_args.kwargs['ephemeral'] is True
     asyncio.run(run())
